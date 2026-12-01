@@ -1,0 +1,52 @@
+name: Publish Windows installer
+on:
+  push:
+    branches: [main]
+    paths: ['.github/releases/windows-alpha.json', '.github/workflows/publish-windows.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const crypto = require('crypto');
+            const config = JSON.parse(fs.readFileSync('.github/releases/windows-alpha.json', 'utf8'));
+            if (config.tag !== 'v0.2.0-alpha.1' || !Array.isArray(config.installerBlobShas) || config.installerBlobShas.length<1 || config.installerBlobShas.length>20 || config.installerBlobShas.some(sha=>!/^[0-9a-f]{40}$/.test(sha)) || !/^[0-9a-f]{64}$/.test(config.sha256)) throw new Error('Invalid release manifest');
+            const {owner,repo} = context.repo;
+            const parts=[];
+            for(const sha of config.installerBlobShas) {
+              const {data:blob}=await github.rest.git.getBlob({owner,repo,file_sha:sha});
+              if(blob.encoding!=='base64' || blob.size>1000000) throw new Error('Unexpected release transport object');
+              parts.push(Buffer.from(blob.content.replace(/\s/g,''),'base64'));
+            }
+            const compressed=Buffer.concat(parts);
+            if(crypto.createHash('sha256').update(compressed).digest('hex')!==config.transportSha256) throw new Error('Transport integrity check failed');
+            const installer=require('zlib').gunzipSync(compressed,{maxOutputLength:25000000});
+            if (installer.length !== config.bytes || crypto.createHash('sha256').update(installer).digest('hex') !== config.sha256 || installer.subarray(0,2).toString() !== 'MZ') throw new Error('Installer integrity check failed');
+            let release;
+            try { release = (await github.rest.repos.getReleaseByTag({owner,repo,tag:config.tag})).data; }
+            catch(error) { if(error.status !== 404) throw error; }
+            if (!release) release = (await github.rest.repos.createRelease({owner,repo,tag_name:config.tag,target_commitish:context.sha,name:config.title,body:config.notes,draft:true,prerelease:true,make_latest:'false'})).data;
+            const files = [
+              ['Vproduct-Setup.exe',installer,'application/octet-stream'],
+              ['Vproduct-Setup.exe.sha256',Buffer.from(config.sha256+'  Vproduct-Setup.exe\n'),'text/plain'],
+              ['build-info.json',Buffer.from(JSON.stringify(config.buildInfo,null,2)+'\n'),'application/json']
+            ];
+            const assets=(await github.rest.repos.listReleaseAssets({owner,repo,release_id:release.id})).data;
+            for(const [name,data,mime] of files) {
+              const existing=assets.find(a=>a.name===name);
+              const expected='sha256:'+crypto.createHash('sha256').update(data).digest('hex');
+              if(existing) {if(existing.size!==data.length || existing.digest!==expected) throw new Error('Refusing to overwrite existing release asset '+name);continue;}
+              await github.rest.repos.uploadReleaseAsset({owner,repo,release_id:release.id,name,headers:{'content-type':mime,'content-length':data.length},data});
+            }
+            const verified=(await github.rest.repos.listReleaseAssets({owner,repo,release_id:release.id})).data;
+            for(const [name,data] of files) {const asset=verified.find(a=>a.name===name);if(!asset || asset.size!==data.length || asset.digest!==('sha256:'+crypto.createHash('sha256').update(data).digest('hex'))) throw new Error('Published asset failed verification '+name);}
+            if(release.draft) release=(await github.rest.repos.updateRelease({owner,repo,release_id:release.id,draft:false,prerelease:true,make_latest:'false'})).data;
+            await core.summary.addHeading('Windows installer published').addLink('Download Vproduct Setup',verified.find(a=>a.name==='Vproduct-Setup.exe').browser_download_url).write();
